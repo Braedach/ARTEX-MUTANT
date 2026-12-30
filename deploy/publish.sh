@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Script: publish.sh
-# Version: 1.0.0
+# Version: 1.2.0
 # Created: 2026-10-11
 #
 # Summary:
@@ -68,8 +68,20 @@
 #       that build first: a static frontend export via a node:20-bookworm
 #       container, then the Go binary via a golang:1.26-bookworm container
 #       (-tags embedui -buildvcs=false).
+#     - Runs unattended: standard input is closed and nothing prompts. The
+#       token is read from /etc/davros/ghcr-token (GHCR_TOKEN_FILE changes
+#       the path) and that file is never written or deleted. Docker's sign-in
+#       goes to a private temporary DOCKER_CONFIG, deleted on exit, so
+#       settings in ~/.docker are not used. `kill -9` skips the clean-up.
 #
 # Changelog:
+#   1.2.0 (2026-12-30) - Reads the build host's one token file directly: no
+#     copy or symlink in the state directory. Never asks for a token, never
+#     writes the file, and no longer deletes it when a sign-in is refused.
+#     Sign-in is tried 3 times, then stops with nothing built, and is deleted
+#     on every exit. The token reaches `gh` only for the release command.
+#     No longer prunes other projects' untagged images. (The Version field
+#     above had stayed at 1.0.0.)
 #   1.1.1 (2026-10-11) - Clear web/.next before every frontend build —
 #     found live that Next.js's persistent build cache doesn't key on
 #     NEXT_PUBLIC_LOCALE changes, so a later run with a different value
@@ -87,31 +99,25 @@
 
 set -euo pipefail
 
+# Unattended: nothing below may wait for an answer.
+exec </dev/null
+export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1
+
 # ---- configuration ----------------------------------------------------------
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# State (log, cached GitHub token, digests) lives BESIDE the clone, never inside
-# it: the clone is the Docker build context, and this directory holds a token
-# that can write to this account's repositories. Matches the fleet's other two
-# publish.sh setups (spiderfoot, unifi-gateway-mcp). Was PUBLISH_STATE_ROOT-
-# overridden by hand to /opt/artex-mutant-publish before this default changed to
-# match it directly; the old in-repo default (deploy/build, gitignored) left a
-# stale /opt/artex-publish behind from before the ARTEX -> ARTEX-MUTANT rename
-# whenever the override was forgotten (Design-Reference.md 17.4).
+# State (log, publish state, release zip) lives BESIDE the clone, never inside
+# it: the clone is the Docker build context. It holds no token.
 STATE_ROOT="${PUBLISH_STATE_ROOT:-$(dirname "$REPO_ROOT")/artex-mutant-publish}"
 case "$(realpath -m "$STATE_ROOT")/" in
   "$(realpath -m "$REPO_ROOT")/"*)
     echo "[ERROR] STATE_ROOT (${STATE_ROOT}) is inside the repo / Docker build context (${REPO_ROOT})." >&2
-    echo "[ERROR] It holds the GitHub token; refusing to run. Set PUBLISH_STATE_ROOT outside the clone." >&2
+    echo "[ERROR] It holds build logs and state; refusing to run. Set PUBLISH_STATE_ROOT outside the clone." >&2
     exit 1 ;;
 esac
 LOG_FILE="${STATE_ROOT}/publish.log"
-GHCR_TOKEN_FILE="${STATE_ROOT}/.ghcr-token"   # chmod 600, outside the repo
-# Fleet-wide shared store for the one Davros build token (every project on this
-# host uses the same PAT; Design-Reference.md 17.1/17.4). A fresh save below
-# goes here, not to GHCR_TOKEN_FILE directly, so rotating or re-entering the
-# token in any one project's run fixes it for all of them instead of forking
-# another local copy.
-DAVROS_GHCR_TOKEN_CANONICAL="/etc/davros/ghcr-token"
+# The build token: one root-only file for every project on the build host, outside
+# every repo and Docker build context. Override with GHCR_TOKEN_FILE.
+GHCR_TOKEN_FILE="${GHCR_TOKEN_FILE:-/etc/davros/ghcr-token}"
 
 GHCR_NAMESPACE="braedach"
 GHCR_REGISTRY="ghcr.io"
@@ -147,65 +153,57 @@ VERSION="${TAG#v}"
 
 mkdir -p "$STATE_ROOT"
 
+# Runs on ANY exit, not just a clean one: a run that dies after the image is
+# built or pushed (e.g. `gh release create` failing under set -e) used to skip
+# the cleanup at the bottom of this script entirely, leaving that run's image
+# on disk - the same kind of leftover-image buildup a stale RC tag causes,
+# just via a failed/retried run instead. Tags that were never created (e.g.
+# GHCR_REF_LATEST on an -rc build) just no-op here.
+cleanup_images() {
+  local tags=()
+  [[ -n "${IMAGE_LOCAL:-}" ]] && tags+=("$IMAGE_LOCAL")
+  [[ -n "${GHCR_REF_VER:-}" ]] && tags+=("$GHCR_REF_VER")
+  [[ -n "${GHCR_REF_LATEST:-}" ]] && tags+=("$GHCR_REF_LATEST")
+  [[ ${#tags[@]} -eq 0 ]] && return 0
+  docker rmi "${tags[@]}" >/dev/null 2>&1 || true
+}
+
+# ---- clean-up on every exit --------------------------------------------------
+# A script has one EXIT trap, so everything to undo is in here. The sign-in goes first: it matters most.
+BUILD_STARTED=0
+cleanup() {
+  rm -rf "$DOCKER_CONFIG"
+  if [[ "$BUILD_STARTED" -eq 1 ]]; then cleanup_images; fi
+}
+
 # ---- GHCR + GitHub auth (mandatory, skipped for --check) --------------------
 if [[ "$CHECK_ONLY" -eq 0 ]]; then
-  GH_TOKEN_VAL=""
-  FROM_CACHE=0
-  if [[ -f "$GHCR_TOKEN_FILE" ]]; then
-    GH_TOKEN_VAL=$(cat "$GHCR_TOKEN_FILE")
-    FROM_CACHE=1
-  elif [[ -t 0 ]]; then
-    read -srp "GitHub token (classic PAT, write:packages + repo scope): " GH_TOKEN_VAL
-    echo
-  else
-    error "No GHCR_TOKEN_FILE and no TTY to prompt (unattended run before first interactive setup?)."
-    error "Run once interactively first, or: echo \"ghp_xxx\" > ${GHCR_TOKEN_FILE} && chmod 600 ${GHCR_TOKEN_FILE}"
+  command -v gh >/dev/null 2>&1 || { error "gh CLI not found - needed to create the GitHub Release. Install github.com/cli/cli."; exit 1; }
+
+  # The one token file is only read here, never written or deleted: every project on the host relies on it.
+  if [[ ! -s "$GHCR_TOKEN_FILE" || ! -r "$GHCR_TOKEN_FILE" ]]; then
+    error "No readable build token in ${GHCR_TOKEN_FILE}. Nothing was built."
+    error "Create the file on the build host (root, chmod 600), then run this again."
     exit 1
   fi
+  # Docker writes a sign-in, token included, to its config directory. A private temporary one keeps it out of
+  # ~/.docker, where every other build on the host could use it.
+  DOCKER_CONFIG="$(mktemp -d)"; export DOCKER_CONFIG
+  trap cleanup EXIT
 
   info "Logging in to ${GHCR_REGISTRY} as ${GHCR_NAMESPACE}..."
-  LOGIN_OK=0
-  if echo "${GH_TOKEN_VAL}" | docker login "${GHCR_REGISTRY}" --username "${GHCR_NAMESPACE}" --password-stdin; then
-    LOGIN_OK=1
-  elif [[ "$FROM_CACHE" -eq 1 ]]; then
-    warn "${GHCR_REGISTRY} login failed with the cached token in ${GHCR_TOKEN_FILE} - it has likely expired or been revoked."
-    rm -f "$GHCR_TOKEN_FILE"
-    warn "Removed the stale token file."
-    if [[ -t 0 ]]; then
-      read -srp "Replacement GitHub token (classic PAT, write:packages + repo scope): " GH_TOKEN_VAL
-      echo
-      FROM_CACHE=0
-      if echo "${GH_TOKEN_VAL}" | docker login "${GHCR_REGISTRY}" --username "${GHCR_NAMESPACE}" --password-stdin; then
-        LOGIN_OK=1
-      fi
+  LOGIN_TRIES=3
+  for (( try = 1; ; try++ )); do
+    docker login "${GHCR_REGISTRY}" --username "${GHCR_NAMESPACE}" --password-stdin <"$GHCR_TOKEN_FILE" >/dev/null && break
+    if [[ "$try" -ge "$LOGIN_TRIES" ]]; then
+      error "${GHCR_REGISTRY} refused the token in ${GHCR_TOKEN_FILE}, or cannot be reached (${LOGIN_TRIES} tries). Nothing was built."
+      error "The file is unchanged. It needs a classic PAT with write:packages + repo."
+      exit 1
     fi
-  fi
-
-  if [[ "$LOGIN_OK" -eq 1 ]]; then
-    ok "${GHCR_REGISTRY} login successful"
-  else
-    error "${GHCR_REGISTRY} login failed - check GHCR_NAMESPACE and the token (needs write:packages scope, classic token)."
-    exit 1
-  fi
-
-  if [[ ! -f "$GHCR_TOKEN_FILE" && -t 0 ]]; then
-    read -rp "Save for future/repeat runs at ${GHCR_TOKEN_FILE}? [y/N] " save_answer
-    if [[ "$save_answer" =~ ^[Yy] ]]; then
-      if ( umask 077; echo "$GH_TOKEN_VAL" > "$DAVROS_GHCR_TOKEN_CANONICAL" ) 2>/dev/null; then
-        chmod 600 "$DAVROS_GHCR_TOKEN_CANONICAL"
-        ln -sf "$DAVROS_GHCR_TOKEN_CANONICAL" "$GHCR_TOKEN_FILE"
-        info "Saved to the shared token store (${DAVROS_GHCR_TOKEN_CANONICAL}); ${GHCR_TOKEN_FILE} now symlinks to it"
-      else
-        umask 077
-        echo "$GH_TOKEN_VAL" > "$GHCR_TOKEN_FILE"
-        chmod 600 "$GHCR_TOKEN_FILE"
-        warn "Could not write ${DAVROS_GHCR_TOKEN_CANONICAL} - saved a LOCAL copy at ${GHCR_TOKEN_FILE} instead. Move it into the shared store and symlink by hand."
-      fi
-    fi
-  fi
-
-  command -v gh >/dev/null 2>&1 || { error "gh CLI not found - needed to create the GitHub Release. Install github.com/cli/cli."; exit 1; }
-  export GH_TOKEN="$GH_TOKEN_VAL"
+    warn "${GHCR_REGISTRY} login failed (try ${try} of ${LOGIN_TRIES}); trying again in 10 seconds."
+    sleep 10
+  done
+  ok "${GHCR_REGISTRY} login successful"
 fi
 
 # ---- check out the requested tag in-place -----------------------------------
@@ -274,23 +272,7 @@ ok "Binary built: $(du -h "${REPO_ROOT}/dist/amd64/artex" | cut -f1)"
 
 # ---- build: Docker image via the repo's own Dockerfile -----------------------
 IMAGE_LOCAL="artex:${TAG}"
-
-# Runs on ANY exit, not just a clean one: a run that dies after the image is
-# built or pushed (e.g. `gh release create` failing under set -e) used to skip
-# the cleanup at the bottom of this script entirely, leaving that run's image
-# on disk - the same kind of leftover-image buildup a stale RC tag causes,
-# just via a failed/retried run instead. Tags that were never created (e.g.
-# GHCR_REF_LATEST on an -rc build) just no-op here.
-cleanup_images() {
-  local tags=()
-  [[ -n "${IMAGE_LOCAL:-}" ]] && tags+=("$IMAGE_LOCAL")
-  [[ -n "${GHCR_REF_VER:-}" ]] && tags+=("$GHCR_REF_VER")
-  [[ -n "${GHCR_REF_LATEST:-}" ]] && tags+=("$GHCR_REF_LATEST")
-  [[ ${#tags[@]} -eq 0 ]] && return 0
-  docker rmi "${tags[@]}" >/dev/null 2>&1 || true
-  docker image prune -f >/dev/null 2>&1 || true
-}
-trap cleanup_images EXIT
+BUILD_STARTED=1
 
 info "docker build (uses the pre-built dist/amd64/artex above)..."
 docker build -t "$IMAGE_LOCAL" "$REPO_ROOT" 2>&1 | tee -a "$LOG_FILE"
@@ -332,7 +314,7 @@ ok "Packaged ${PKG_DIR}/artex-${VERSION}-linux-amd64.zip"
 
 # ---- create the GitHub Release ----------------------------------------------
 info "Creating GitHub Release ${TAG} on ${GH_REPO_SLUG}..."
-gh release create "$TAG" \
+GH_TOKEN="$(<"$GHCR_TOKEN_FILE")" gh release create "$TAG" \
   --repo "$GH_REPO_SLUG" \
   $([[ "$IS_RC" -eq 1 ]] && echo --prerelease) \
   --title "ARTEX ${TAG}" \
@@ -348,8 +330,7 @@ ok "Release ${TAG} published: https://github.com/${GH_REPO_SLUG}/releases/tag/${
   echo "published=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$STATE_FILE"
 
-# Local images (and the build cache) are removed by the cleanup_images EXIT
-# trap above, which runs here too on a normal, successful exit.
+# Local images are removed by the EXIT trap above, which runs here too on a normal, successful exit.
 
 ok "Build and publish complete for ${TAG}"
 echo ""
