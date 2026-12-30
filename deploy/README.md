@@ -81,10 +81,15 @@ of `publish.sh` to your own.)
   in-place, which would otherwise yank you off whatever branch you're
   developing on
 
-The script prompts for the token interactively the first time, or reads a
-cached copy from `build/.ghcr-token` (chmod 600, gitignored) for
-unattended/repeat runs — never pass it as a CLI argument or env var at the
-shell (history/`ps` exposure), and never commit it.
+The script reads the token from `/etc/davros/ghcr-token` (`GHCR_TOKEN_FILE` changes the path; root-only,
+`chmod 600`). Create that file first. The script runs unattended: it never asks for a token and never writes
+or deletes the file. A failed sign-in is tried 3 times; then, or at once if the file is missing, it stops with
+nothing built. Docker's sign-in goes to a temporary folder that is deleted on every exit. Never pass the token
+as a CLI argument or env var (history/`ps` exposure), and never commit it.
+
+Versions before 1.2.0 kept a copy or symlink of the token at `artex-mutant-publish/.ghcr-token` beside the clone,
+and left a sign-in in Docker's own config. If you used one, delete that `.ghcr-token` and run
+`docker logout ghcr.io` once.
 
 **One-time, after the first push:** GHCR defaults a new package to private.
 Flip `ghcr.io/<your-namespace>/artex` to Public in GitHub's package

@@ -15,6 +15,12 @@ release history (0.3.x and earlier) and contributor list are preserved verbatim 
 
 ## [Unreleased]
 
+### Publishing
+
+- **`deploy/publish.sh` 1.2.0 never asks for a token and stores none.** It reads the build host's one token file, tries
+  a failed sign-in 3 times, then stops with nothing built. It used to delete the token file when a sign-in was refused.
+  Docker's sign-in is deleted on every exit, and other projects' untagged images are left alone.
+
 ### Multi-user accounts and roles (phase 2: API tokens)
 
 - **API tokens** let a script or an assistant act as one account without its password. A token looks like
